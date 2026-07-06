@@ -27,6 +27,9 @@ teardown() {
     scp -o StrictHostKeyChecking=no -i "$KEY" -P "$PORT" \
         root@"$IP":/workspace/run.log "$SAVE_DIR/run.log" 2>/dev/null \
         && echo "    saved run.log" || echo "    (no run.log to save)"
+    scp -r -o StrictHostKeyChecking=no -i "$KEY" -P "$PORT" \
+        root@"$IP":/workspace/qwench/out "$SAVE_DIR/out" 2>/dev/null \
+        && echo "    saved out/" || true
     for i in 1 2 3 4 5; do  # terminate with retries — a DNS blip must not orphan the pod
         if runpodctl pod remove "$POD_ID" >/dev/null 2>&1; then
             echo ">>> pod $POD_ID terminated"; return 0
