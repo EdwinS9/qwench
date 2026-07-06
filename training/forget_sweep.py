@@ -73,7 +73,7 @@ def run(model_name: str, epochs: int, lr: float, mmlu_n: int, eval_n: int):
 
     def snapshot(model, step, tag):
         acc = mmlu_accuracy(model, tok, mmlu_items)
-        plan = evaluate(model, tok, probe, train_rows, cfg, rng)[0]["eval/plan_success"]
+        plan = evaluate(model, tok, probe, cfg)[0]["eval/plan_success"]
         wandb.log({"forget/mmlu": acc, "forget/plan_success": plan}, step=step)
         print(f"[{tag}] step={step} mmlu={acc:.3f} plan_success={plan:.3f}")
         return acc, plan

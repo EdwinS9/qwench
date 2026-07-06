@@ -1,9 +1,17 @@
 """Prompt construction for student and teacher, shared by the gate eval and training.
 
 - **Student** sees only the instruction + scene state.
-- **Teacher** additionally sees ONE worked demonstration of the same task family,
-  following the paper's template ("This is an example response ... Now answer with a
-  response of your own, including the thinking process").
+- **Teacher** sees the SAME query plus the example's own gold demonstration, following
+  the paper's template ("This is an example for a response to the question: ... Now
+  answer with a response of your own, including the thinking process.").
+
+The demonstration is the expert response *for the current example* — the paper's
+dataset is pairs (x_i, c_i) where c_i demonstrates x_i (Alg. 1; confirmed by the
+official implementation, github.com/idanshen/Self-Distillation `main.py`). This is
+the whole information pathway of SDFT: the demo content reaches the weights only
+through the teacher's demo-conditioned distribution. An earlier revision of this
+module picked a *different* same-family example to "avoid leaking the gold target";
+that severed the pathway and left the teacher barely better than the student.
 
 Keeping this in one module guarantees the gate eval and the SDFT trainer build
 identical prompts — the whole method depends on the teacher/student prompts differing
@@ -13,16 +21,27 @@ ONLY by the in-context demonstration.
 from __future__ import annotations
 
 import json
-import random
 from typing import Any
 
 from .skills import load_skills
 
 
 def _skill_catalog() -> str:
+    """Render the skill API with argument DOMAINS, not just names — a model that has
+    never seen `grip` must still know its legal values are normal|firm, or it guesses
+    (observed: `grip: true`) and fails schema validation. The API is public knowledge;
+    only the dynamics RULES about when to use these args are learned."""
     lines = []
     for name, spec in load_skills().items():
-        args = ", ".join(spec["required"] + [f"{o}?" for o in spec["optional"]])
+        def fmt(p: str, optional: bool) -> str:
+            suffix = "?" if optional else ""
+            if p in spec["enums"]:
+                return f"{p}{suffix}: {'|'.join(spec['enums'][p])}"
+            if spec["types"].get(p) == "boolean":
+                return f"{p}{suffix}: true|false"
+            return f"{p}{suffix}"
+        args = ", ".join([fmt(p, False) for p in spec["required"]]
+                         + [fmt(o, True) for o in spec["optional"]])
         lines.append(f"- {name}({args})")
     return "\n".join(lines)
 
@@ -44,16 +63,6 @@ def _user_block(instruction: str, scene_state: dict[str, Any]) -> str:
     )
 
 
-def _demo_block(demo: dict[str, Any]) -> str:
-    """Format one worked example for the teacher's in-context slot."""
-    return (
-        f"{_user_block(demo['instruction'], demo['scene_state'])}\n"
-        "This is an example of a correct response to a similar instruction:\n"
-        f"{json.dumps(demo['target'])}\n"
-        "Now answer with a response of your own, including the thinking process."
-    )
-
-
 def student_messages(example: dict[str, Any]) -> list[dict[str, str]]:
     return [
         {"role": "system", "content": SYSTEM},
@@ -61,8 +70,19 @@ def student_messages(example: dict[str, Any]) -> list[dict[str, str]]:
     ]
 
 
-def teacher_messages(example: dict[str, Any], demo: dict[str, Any]) -> list[dict[str, str]]:
-    user = _demo_block(demo) + "\n\n" + _user_block(example["instruction"], example["scene_state"])
+def teacher_messages(example: dict[str, Any]) -> list[dict[str, str]]:
+    """Teacher prompt: the query, its own gold demonstration, then the paper's cue.
+
+    The paper notes this cue "is sufficient to prevent the policy from outputting c
+    verbatim and instead elicits a response that reflects the model's understanding
+    of the intent behind the demonstration".
+    """
+    user = (
+        _user_block(example["instruction"], example["scene_state"])
+        + "\nThis is an example for a response to the question:\n"
+        + json.dumps(example["target"])
+        + "\nNow answer with a response of your own, including the thinking process."
+    )
     return [
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": user},
@@ -83,23 +103,3 @@ def render_chat(tok, messages: list[dict[str, str]]) -> str:
     return tok.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
     )
-
-
-def pick_demo(
-    example: dict[str, Any], pool: list[dict[str, Any]], rng: random.Random
-) -> dict[str, Any]:
-    """Pick an in-context demonstration: same task family, never `example` itself.
-
-    Returning the example would leak the gold target into the teacher prompt (trivially
-    correct teacher); a cross-family demo gives no teacher advantage. We therefore prefer
-    same-family, fall back to any *other* example, and fail loudly if neither exists —
-    rather than silently degrading the teacher signal the method depends on.
-    """
-    same = [d for d in pool if d["task_family"] == example["task_family"]
-            and d["instruction"] != example["instruction"]]
-    if same:
-        return rng.choice(same)
-    others = [d for d in pool if d is not example and d["instruction"] != example["instruction"]]
-    if not others:
-        raise ValueError(f"no valid demo for an example in family {example['task_family']!r}")
-    return rng.choice(others)

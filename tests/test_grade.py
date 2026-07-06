@@ -5,7 +5,6 @@ run only has to worry about the model itself.
 """
 
 import json
-import random
 import sys
 from pathlib import Path
 
@@ -13,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from qwench.grade import grade
-from qwench.prompts import pick_demo, student_messages, teacher_messages
+from qwench.prompts import student_messages, teacher_messages
 from qwench.skills import PlanInvalid, extract_json_object, parse_and_validate
 
 
@@ -32,15 +31,14 @@ def test_gold_plans_grade_success():
 
 
 def test_prompts_build():
-    train, heldout = _load("train"), _load("heldout")
-    rng = random.Random(0)
+    heldout = _load("heldout")
     ex = heldout[0]
-    demo = pick_demo(ex, train, rng)
     sm = student_messages(ex)
-    tm = teacher_messages(ex, demo)
-    assert sm[-1]["content"] in tm[-1]["content"]  # teacher = student + demo prefix
-    assert demo["instruction"] in tm[-1]["content"]
-    assert sm[0]["content"] == tm[0]["content"]      # same system prompt
+    tm = teacher_messages(ex)
+    assert sm[-1]["content"] in tm[-1]["content"]     # teacher = student query + demo suffix
+    assert json.dumps(ex["target"]) in tm[-1]["content"]  # the example's OWN gold demo
+    assert "an example for a response" in tm[-1]["content"]  # paper template cue
+    assert sm[0]["content"] == tm[0]["content"]       # same system prompt
 
 
 def _ex(goal):

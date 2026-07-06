@@ -74,7 +74,7 @@ def run(model_name: str, sft_epochs: int, mmlu_n: int, eval_n: int):
                   for r in mmlu]
 
     def measure(m, label):
-        plan = evaluate(m, tok, heldout, train_rows, cfg, rng)[0]["eval/plan_success"]
+        plan = evaluate(m, tok, heldout, cfg)[0]["eval/plan_success"]
         acc = mmlu_accuracy(m, tok, mmlu_items)
         print(f"[{label}] plan_success={plan:.3f}  mmlu={acc:.3f}")
         return {"plan_success": round(plan, 4), "mmlu": round(acc, 4)}

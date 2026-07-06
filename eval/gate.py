@@ -1,21 +1,24 @@
-"""Phase 2 — the teacher-beats-student go/no-go gate, on Modal.
+"""Phase 2 — the teacher-beats-student go/no-go gate.
 
-Runs base Qwen3-8B over the heldout set twice:
+Runs the base model over the heldout set twice:
   - STUDENT: instruction + scene only
-  - TEACHER: same + one in-context demonstration (the SDFT teacher)
+  - TEACHER: same + the example's OWN gold demonstration in context (the SDFT teacher,
+    paper-faithful: the dataset is (x_i, c_i) pairs, so the demo is the expert response
+    to the very query being asked)
 
 Grades both with the same symbolic grader and reports plan-success rates. The gate
 PASSES if the teacher is meaningfully better than the student — that gap is exactly
-what SDFT distills. If the teacher does NOT clearly win, SDFT has nothing to learn
-and we stop before spending on training.
+what SDFT distills. If the teacher does NOT clearly win, the model's in-context
+learning is too weak at this scale (the paper's stated failure mode below ~7B) and
+SDFT has nothing to learn.
 
-Run:
+Run (Modal):
     modal run eval/gate.py                  # full heldout set
     modal run eval/gate.py --limit 32       # quick smoke
-    modal run eval/gate.py --model Qwen/Qwen3-14B
+    modal run eval/gate.py --model Qwen/Qwen3-4B
 
-Requires Modal auth (run `modal token new` once) and, for gated weights, an `HF_TOKEN`
-secret. Qwen3 is open, so a token is usually optional.
+Run (RunPod / bare GPU box — executes the function body in-process):
+    python eval/gate.py --model Qwen/Qwen3-4B --limit 64
 """
 
 from __future__ import annotations
@@ -36,15 +39,14 @@ image = (
 
 app = modal.App("qwench-gate", image=image)
 
-# Persist the HF cache between runs so we don't re-download 8B each time.
+# Persist the HF cache between runs so we don't re-download the model each time.
 hf_cache = modal.Volume.from_name("qwench-hf-cache", create_if_missing=True)
 
 PASS_MARGIN = 0.15  # teacher must beat student by at least this absolute success-rate gap
 
 
 @app.function(gpu="A100-80GB", timeout=60 * 60, volumes={"/root/.cache/huggingface": hf_cache})
-def run_gate(model: str, heldout: list[dict], train: list[dict], limit: int | None):
-    import random
+def run_gate(model: str, heldout: list[dict], limit: int | None):
     import sys
 
     sys.path.insert(0, "/root")
@@ -54,11 +56,10 @@ def run_gate(model: str, heldout: list[dict], train: list[dict], limit: int | No
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from qwench.grade import grade
-    from qwench.prompts import pick_demo, render_chat, student_messages, teacher_messages
+    from qwench.prompts import render_chat, student_messages, teacher_messages
 
     if limit:
         heldout = heldout[:limit]
-    rng = random.Random(0)
     # Plain transformers generation (vLLM dropped — it lagged Qwen3 support). Same stack
     # as training-eval, so the gate's numbers are directly comparable.
     tok = AutoTokenizer.from_pretrained(model)
@@ -82,8 +83,7 @@ def run_gate(model: str, heldout: list[dict], train: list[dict], limit: int | No
         return out
 
     student_out = generate([render_chat(tok, student_messages(ex)) for ex in heldout])
-    teacher_out = generate([render_chat(tok, teacher_messages(ex, pick_demo(ex, train, rng)))
-                            for ex in heldout])
+    teacher_out = generate([render_chat(tok, teacher_messages(ex)) for ex in heldout])
 
     def score(outputs):
         succ, stages = 0, Counter()
@@ -106,12 +106,12 @@ def run_gate(model: str, heldout: list[dict], train: list[dict], limit: int | No
     }
 
 
-@app.local_entrypoint()
-def main(model: str = "Qwen/Qwen3-8B", limit: int = 0):
-    data = REPO / "data"
-    heldout = [json.loads(line) for line in (data / "heldout.jsonl").read_text().splitlines()]
-    train = [json.loads(line) for line in (data / "train.jsonl").read_text().splitlines()]
-    result = run_gate.remote(model, heldout, train, limit or None)
+def _load_heldout(data: str = "data/heldout.jsonl") -> list[dict]:
+    return [json.loads(line)
+            for line in (REPO / data).read_text().splitlines()]
+
+
+def _print_verdict(result: dict) -> None:
     print(json.dumps(result, indent=2))
     print()
     if result["gate_passed"]:
@@ -119,5 +119,26 @@ def main(model: str = "Qwen/Qwen3-8B", limit: int = 0):
               "SDFT has a real teacher signal to distill; proceed to training.")
     else:
         print(f"FAIL: teacher only {result['gap']:+.1%} over student "
-              f"(need >= {PASS_MARGIN:.0%}). The in-context boost is too weak at this scale; "
-              "do NOT start SDFT. Options: larger model, richer demos, or simpler tasks.")
+              f"(need >= {result['pass_margin']:.0%}). The in-context boost is too weak "
+              "at this scale; do NOT start SDFT. Options: larger model, richer demos, "
+              "or simpler tasks.")
+
+
+@app.local_entrypoint()
+def main(model: str = "Qwen/Qwen3-8B", limit: int = 0, data: str = "data/heldout.jsonl"):
+    _print_verdict(run_gate.remote(model, _load_heldout(data), limit or None))
+
+
+# Direct invocation on a raw GPU box (RunPod): run the function body via Modal's
+# `.local()` — no Modal infra needed, just the SDK installed.
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="Qwen/Qwen3-4B")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--data", default="data/heldout.jsonl",
+                    help="heldout JSONL relative to the repo root, e.g. "
+                         "data/dynamics/round1_fragile.heldout.jsonl")
+    a = ap.parse_args()
+    _print_verdict(run_gate.local(a.model, _load_heldout(a.data), a.limit or None))

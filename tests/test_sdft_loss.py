@@ -7,12 +7,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 try:
     import torch
-    from torch.distributions import Categorical
 except ModuleNotFoundError:
     print("skip (no torch) — run on the Modal image")
     sys.exit(0)
 
 from qwench.sdft_loss import analytic_token_kl
+
+
+def _ref_kl(a, b):
+    """KL(softmax(a) ‖ softmax(b)) per position: Σ p (log p − log q)."""
+    log_p = torch.log_softmax(a, -1)
+    log_q = torch.log_softmax(b, -1)
+    return (log_p.exp() * (log_p - log_q)).sum(-1)
 
 
 def test_matches_reference_and_masks():
@@ -23,17 +29,35 @@ def test_matches_reference_and_masks():
     mask = torch.ones(B, T)
     mask[0, 3:] = 0  # mask out some tokens
 
-    got = analytic_token_kl(s, t, mask)
+    # forward (default): KL(teacher ‖ student) — the official-code setting
+    got_fwd = analytic_token_kl(s, t, mask)
+    ref_fwd = (_ref_kl(t, s) * mask).sum() / mask.sum()
+    assert torch.allclose(got_fwd, ref_fwd, atol=1e-5), (got_fwd.item(), ref_fwd.item())
 
-    ref_per_token = Categorical(logits=s).probs * (
-        torch.log_softmax(s, -1) - torch.log_softmax(t, -1)
-    )
-    ref_per_token = ref_per_token.sum(-1)
-    ref = (ref_per_token * mask).sum() / mask.sum()
+    # reverse: KL(student ‖ teacher) — paper Eq. 1 as written
+    got_rev = analytic_token_kl(s, t, mask, direction="reverse")
+    ref_rev = (_ref_kl(s, t) * mask).sum() / mask.sum()
+    assert torch.allclose(got_rev, ref_rev, atol=1e-5), (got_rev.item(), ref_rev.item())
 
-    assert torch.allclose(got, ref, atol=1e-5), (got.item(), ref.item())
-    got.backward()
+    # both directions are non-negative, zero iff identical distributions
+    assert got_fwd.item() >= 0 and got_rev.item() >= 0
+    same = analytic_token_kl(s, s.detach().clone(), mask)
+    assert same.item() < 1e-6
+
+    # gradients flow to the student in both directions
+    got_fwd.backward(retain_graph=True)
     assert s.grad is not None and torch.isfinite(s.grad).all()
+    s.grad = None
+    got_rev.backward()
+    assert s.grad is not None and torch.isfinite(s.grad).all()
+
+    # invalid direction rejected
+    try:
+        analytic_token_kl(s, t, mask, direction="sideways")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for bad direction")
     print("ok")
 
 

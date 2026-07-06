@@ -23,8 +23,10 @@ learning from demonstrations alone, with no reward model**, by making the model 
 teacher:
 
 - **Student** `π_θ(y | x)` — the model answering from the instruction + scene `x` alone.
-- **Teacher** `π(y | x, c)` — the *same* model, additionally shown one in-context
-  demonstration `c`. It is better only because it can see an example.
+- **Teacher** `π(y | x, c)` — the *same* model, additionally shown the example's **own
+  gold demonstration** `c` in context (the paper's dataset is `(x_i, c_i)` pairs). It is
+  better only because it can see the worked answer — and that demo content reaches the
+  weights *only* through the teacher's demo-conditioned distribution.
 
 SDFT distills the teacher's in-context-boosted behavior back into the weights so the
 student no longer needs the example. Because the student only ever imitates a slightly
@@ -33,13 +35,16 @@ curbs forgetting.
 
 Per training step:
 
-1. **Rollout** — the student samples its own plan for `x` (on-policy).
+1. **Rollout** — the student samples its own plan for `x` (on-policy, pure temp-1.0
+   sampling, no top-p/top-k truncation).
 2. **Dual scoring** — those response tokens are scored under both the student and the
-   teacher (same model + demonstration in the prompt).
-3. **Loss** — minimize the reverse KL `D_KL(π_θ(·|x) ‖ π(·|x,c))` over the response
-   tokens, averaged per token via an analytic estimator (`qwench/sdft_loss.py`).
-4. **EMA teacher** — the teacher tracks an exponential moving average of the student,
-   updated after each optimizer step.
+   teacher (same model + the example's gold demonstration in the prompt).
+3. **Loss** — analytic per-token **forward** KL `D_KL(π(·|x,c) ‖ π_θ(·|x))` over the
+   response tokens (`qwench/sdft_loss.py`). The paper's Eq. 1 writes the reverse KL,
+   but the official implementation's README clarifies the published results used the
+   per-token forward KL — mass-covering, with bounded cross-entropy-like gradients.
+4. **EMA teacher** — the teacher tracks an exponential moving average of the student
+   (`α = 0.01`/step), updated after each optimizer step.
 
 A short **go/no-go gate** precedes training: confirm that the demonstration-conditioned
 teacher clearly out-plans the bare student. If it doesn't, SDFT has nothing to distill.

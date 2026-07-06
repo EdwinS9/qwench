@@ -76,7 +76,7 @@ def train(limit: int, epochs: int, lr: float):
     )
     trainer = SFTTrainer(
         model=model, args=sft_cfg, train_dataset=ds, processing_class=tok,
-        callbacks=[PlanEvalCallback(tok, heldout[:cfg.eval_examples], load_examples("train"), cfg)],
+        callbacks=[PlanEvalCallback(tok, heldout[:cfg.eval_examples], cfg)],
     )
     trainer.train()
     print(f"W&B run: {wandb.run.url}")

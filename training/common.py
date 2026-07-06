@@ -23,11 +23,26 @@ from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
 
 from qwench.grade import grade
-from qwench.prompts import pick_demo, render_chat, student_messages, teacher_messages
+from qwench.prompts import render_chat, student_messages, teacher_messages
 from qwench.sdft_loss import analytic_token_kl
 from training.genutil import trim_to_first_eos
 
 REPO_REMOTE = "/root"  # where the repo is mounted inside the Modal image
+
+
+def data_root() -> Path:
+    """Locate the data dir across environments: env override (rog/local), the Modal/
+    RunPod mount, then the repo checkout."""
+    import os
+    if os.environ.get("QWENCH_DATA_DIR"):
+        return Path(os.environ["QWENCH_DATA_DIR"])
+    if (Path(REPO_REMOTE) / "data").exists():
+        return Path(REPO_REMOTE) / "data"
+    return Path(__file__).resolve().parent.parent / "data"
+
+
+def load_jsonl(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in Path(path).read_text().splitlines()]
 
 
 @dataclass
@@ -45,7 +60,8 @@ class TrainConfig:
     lora_r: int = 32
     lora_alpha: int = 64
     # SDFT-only
-    ema_alpha: float = 0.02                  # teacher EMA rate (paper: {0.01,0.02,0.05})
+    ema_alpha: float = 0.01                  # teacher EMA rate/step (paper sweep {0.01,0.02,0.05};
+                                             # official main.py: 0.01, synced every step)
     # eval / logging
     eval_steps: int = 25
     eval_examples: int = 64
@@ -56,8 +72,7 @@ class TrainConfig:
 
 
 def load_examples(split: str) -> list[dict[str, Any]]:
-    path = Path(REPO_REMOTE) / "data" / f"{split}.jsonl"
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    return load_jsonl(data_root() / f"{split}.jsonl")
 
 
 def load_tokenizer(model: str) -> AutoTokenizer:
@@ -164,7 +179,10 @@ def generate_batched(model, tok, prompts: list[str], *, max_new_tokens: int,
     gen_kwargs: dict[str, Any] = {"max_new_tokens": max_new_tokens, "use_cache": True,
                                   "pad_token_id": tok.pad_token_id}
     if do_sample:
-        gen_kwargs.update(do_sample=True, temperature=temperature, top_p=top_p)
+        # top_k=0 / min_p=0 explicitly, or Qwen3's generation_config.json silently
+        # injects top_k=20 — truncating the rollout distribution off-policy.
+        gen_kwargs.update(do_sample=True, temperature=temperature, top_p=top_p,
+                          top_k=0, min_p=0.0)
     else:
         gen_kwargs["do_sample"] = False
 
@@ -194,22 +212,21 @@ def to_prompt_completion(tok, example: dict[str, Any]) -> dict[str, str]:
 
 # --- realtime metrics ------------------------------------------------------
 @torch.no_grad()
-def _gold_continuation_kl_gap(model, tok, examples, train_pool, rng, max_len):
-    """Mean token KL( student(·|x) ‖ teacher(·|x,c) ) over gold continuations.
+def _gold_continuation_kl_gap(model, tok, examples, max_len):
+    """Mean token KL( teacher(·|x,c) ‖ student(·|x) ) over gold continuations.
 
     The paper's health signal: a demonstration-conditioned teacher should stay *close*
     to the student (low gap) while being more correct. SDFT should shrink this gap over
     training; SFT need not. Computed with the *current* model in both roles, through the
-    SAME analytic_token_kl estimator as the training loss, so the number is comparable
-    across SFT and SDFT.
+    SAME analytic_token_kl estimator (same direction) as the training loss, so the
+    number is comparable across SFT and SDFT.
     """
     gaps = []
     for ex in examples:
-        demo = pick_demo(ex, train_pool, rng)
         cont = json.dumps(ex["target"]) + tok.eos_token
         cont_ids = tok(cont, add_special_tokens=False).input_ids
         s_pids = tok(render_chat(tok, student_messages(ex)), add_special_tokens=False).input_ids
-        t_pids = tok(render_chat(tok, teacher_messages(ex, demo)),
+        t_pids = tok(render_chat(tok, teacher_messages(ex)),
                      add_special_tokens=False).input_ids
 
         s = response_logits(model, s_pids, cont_ids, max_len)
@@ -234,7 +251,7 @@ def define_wandb_metrics():
 
 
 @torch.no_grad()
-def evaluate(model, tok, examples, train_pool, cfg, rng):
+def evaluate(model, tok, examples, cfg):
     """Generate plans on a heldout slice, grade them, and gather sample rows.
 
     Returns (metrics, samples). Metrics include the aggregate plan-success, a per-family
@@ -261,7 +278,7 @@ def evaluate(model, tok, examples, train_pool, cfg, rng):
         if i < cfg.n_samples_logged:
             samples.append([fam, ex["instruction"], text[:600], v["success"], v["stage"]])
     kl_gap = _gold_continuation_kl_gap(model, tok, examples[:cfg.n_samples_logged * 4],
-                                       train_pool, rng, cfg.max_len)
+                                       cfg.max_len)
     model.train()
     n = len(examples)
     return {
@@ -279,14 +296,11 @@ class PlanEvalCallback(TrainerCallback):
     best (strict improvement), keeping the earliest peak checkpoint (least over-trained).
     """
 
-    def __init__(self, tok, eval_examples, train_pool, cfg: TrainConfig,
+    def __init__(self, tok, eval_examples, cfg: TrainConfig,
                  save_dir: str | None = None, save_adapter: str | None = None):
-        import random
         self.tok = tok
         self.eval_examples = eval_examples
-        self.train_pool = train_pool
         self.cfg = cfg
-        self.rng = random.Random(cfg.seed)
         self.save_dir = save_dir
         self.save_adapter = save_adapter
         self.best = -1.0
@@ -294,8 +308,7 @@ class PlanEvalCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kw):
         if state.global_step == 0 or state.global_step % self.cfg.eval_steps != 0:
             return
-        metrics, samples = evaluate(model, self.tok, self.eval_examples, self.train_pool,
-                                    self.cfg, self.rng)
+        metrics, samples = evaluate(model, self.tok, self.eval_examples, self.cfg)
         step = state.global_step
         table = wandb.Table(
             columns=["step", "family", "instruction", "generated_plan", "success", "stage"],

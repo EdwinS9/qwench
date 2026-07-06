@@ -89,7 +89,7 @@ def run(mmlu_n: int, sft_epochs: int, eval_n: int):
     )
     SFTTrainer(
         model=model, args=sft_cfg, train_dataset=ds, processing_class=tok,
-        callbacks=[PlanEvalCallback(tok, heldout[:cfg.eval_examples], train_rows, cfg,
+        callbacks=[PlanEvalCallback(tok, heldout[:cfg.eval_examples], cfg,
                                     save_dir=sft_best, save_adapter="default")],
     ).train()
     model.set_adapter("default")
@@ -120,7 +120,7 @@ def run(mmlu_n: int, sft_epochs: int, eval_n: int):
         m = fresh_base()
         if adapter is not None:
             m = PeftModel.from_pretrained(m, adapter).eval()
-        plan = evaluate(m, tok, heldout, train_rows, cfg, rng)[0]["eval/plan_success"]
+        plan = evaluate(m, tok, heldout, cfg)[0]["eval/plan_success"]
         mmlu_acc = mmlu_accuracy(m, tok, mmlu_items)
         results[name] = {"plan_success": round(plan, 4), "mmlu": round(mmlu_acc, 4)}
         print(f"[{name}] plan_success={plan:.3f}  mmlu={mmlu_acc:.3f}")

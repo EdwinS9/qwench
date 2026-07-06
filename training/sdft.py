@@ -57,7 +57,7 @@ def train(limit: int, epochs: int, lr: float, ema_alpha: float):
     import wandb
     from transformers import Trainer, TrainerCallback, TrainingArguments
 
-    from qwench.prompts import pick_demo, render_chat, student_messages, teacher_messages
+    from qwench.prompts import render_chat, student_messages, teacher_messages
     from qwench.sdft_loss import analytic_token_kl
     from training.common import (
         STUDENT_ADAPTER,
@@ -85,11 +85,9 @@ def train(limit: int, epochs: int, lr: float, ema_alpha: float):
     heldout = load_examples("heldout")
     if limit:
         train_rows = train_rows[:limit]
-    train_pool = load_examples("train")
     model = load_model(cfg)
     # EMA teacher = a second frozen LoRA adapter on the SAME base (no full model copy).
     add_ema_teacher_adapter(model, cfg)
-    rng = random.Random(cfg.seed)
     log = logging.getLogger("qwench.sdft")
 
     class SDFTTrainer(Trainer):
@@ -106,10 +104,12 @@ def train(limit: int, epochs: int, lr: float, ema_alpha: float):
             losses, cont_lens = [], []
             try:
                 # 1. ROLLOUT — sample all plans in the micro-batch at once (student adapter).
+                # Pure on-policy sampling (temp 1.0, no nucleus/top-k truncation), matching
+                # the official implementation's defaults.
                 model.set_adapter(STUDENT_ADAPTER)
                 prompts = [render_chat(tok, student_messages(ex)) for ex in batch]
                 conts = generate_batched(model, tok, prompts, max_new_tokens=cfg.max_new_tokens,
-                                         do_sample=True, temperature=1.0, top_p=0.95,
+                                         do_sample=True, temperature=1.0, top_p=1.0,
                                          batch_size=len(batch))
                 # keep only examples that produced a non-empty rollout
                 items = [(tok(p, add_special_tokens=False).input_ids, c, ex)
@@ -119,10 +119,10 @@ def train(limit: int, epochs: int, lr: float, ema_alpha: float):
                 s_logits = [response_logits(model, pids, c, cfg.max_len) for pids, c, _ in items]
 
                 # 3. TEACHER scoring (no grad) — one adapter swap for the whole batch.
+                # The demo is the example's OWN gold plan (paper: dataset = (x_i, c_i) pairs).
                 t_pids = []
                 for _, _, ex in items:
-                    demo = pick_demo(ex, train_pool, rng)
-                    t_prompt = render_chat(tok, teacher_messages(ex, demo))
+                    t_prompt = render_chat(tok, teacher_messages(ex))
                     t_pids.append(tok(t_prompt, add_special_tokens=False).input_ids)
                 try:
                     model.set_adapter(TEACHER_ADAPTER)
@@ -191,7 +191,7 @@ def train(limit: int, epochs: int, lr: float, ema_alpha: float):
         callbacks=[EMACallback(),
                    # eval/checkpoint on the FULL heldout so sdft-best reflects true
                    # held-out performance (not an easier 64-example subset).
-                   PlanEvalCallback(tok, heldout, train_pool, cfg,
+                   PlanEvalCallback(tok, heldout, cfg,
                                     save_dir=best_dir, save_adapter=STUDENT_ADAPTER)],
     )
     trainer.train()

@@ -49,16 +49,30 @@ A LoRA adapter for [`Qwen/Qwen3-8B`](https://huggingface.co/Qwen/Qwen3-8B), trai
 scene description into a sequence of robot **skill calls** (`navigate_to, pick, place, open,
 close, push, detect, done`).
 
-This is a faithful research reproduction of the method in *Self-Distillation Enables Continual
+This is a research reproduction of the method in *Self-Distillation Enables Continual
 Learning* (Shenfeld, Damani, Hübotter & Agrawal, [arXiv:2601.19897](https://arxiv.org/abs/2601.19897)).
 Code: https://github.com/EdwinS9/qwench
 
 ## Method (brief)
 
-SDFT distills a **few-shot teacher** (the model shown one in-context demonstration) into the
-**zero-shot student** (no demonstration), using an on-policy reverse-KL objective computed on
-the student's own sampled plans, with an EMA teacher. The aim is to absorb in-context skill
-into the weights while staying close to the base model's distribution.
+SDFT distills a **demonstration-conditioned teacher** (the model shown the example's own gold
+demonstration in context) into the **zero-shot student** (no demonstration), using an analytic
+per-token **forward KL** — KL(teacher ‖ student) — computed on the student's own on-policy
+sampled plans (pure temperature-1.0 sampling), with an EMA-of-the-student teacher (α=0.01/step).
+The aim is to absorb in-context skill into the weights while staying close to the base model's
+distribution. Note: the paper's Eq. 1 writes the reverse KL, but the official implementation's
+README clarifies the published results used the per-token forward KL, which is what this repo
+implements.
+
+## Provenance note (read this)
+
+**Checkpoints published before 2026-07-03 were trained with a pre-audit variant** that diverges
+from the paper in two ways: the in-context demonstration was a *different* same-family example
+(not the example's own demonstration), and the loss was the per-token *reverse* KL. An audit
+against the official implementation (github.com/idanshen/Self-Distillation) identified both
+divergences; see `SPEC.md` ("Corrections") in the code repo. The evaluation numbers below
+describe the variant checkpoint. A retrain with the corrected, paper-faithful recipe is planned;
+until then treat this adapter as an SDFT *variant*, not a faithful reproduction.
 
 ## Intended use
 

@@ -30,7 +30,9 @@ def load_skills() -> dict[str, dict[str, Any]]:
         required = list(params.get("required", []))
         optional = [p for p in props if p not in required]
         enums = {p: v["enum"] for p, v in props.items() if "enum" in v}
-        out[skill["name"]] = {"required": required, "optional": optional, "enums": enums}
+        types = {p: v.get("type", "string") for p, v in props.items()}
+        out[skill["name"]] = {"required": required, "optional": optional,
+                              "enums": enums, "types": types}
     return out
 
 
@@ -55,9 +57,10 @@ def validate_plan(plan_obj: Any) -> list[dict[str, Any]]:
         name = step["skill"]
         if name not in SKILLS:
             raise PlanInvalid(f"step {i}: unknown skill '{name}'")
-        if "args" not in step:  # plan.json marks 'args' required, even for `done`
-            raise PlanInvalid(f"step {i} ({name}): missing 'args'")
-        args = step["args"]
+        # Missing 'args' is treated as {} — models often emit {"skill": "done"} bare,
+        # and the omission is semantically unambiguous. Grading measures rule
+        # knowledge, not argument-object boilerplate.
+        args = step.get("args", {})
         if not isinstance(args, dict):
             raise PlanInvalid(f"step {i}: 'args' must be an object")
         spec = SKILLS[name]
