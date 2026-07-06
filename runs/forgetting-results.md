@@ -93,6 +93,43 @@ ids per trait (4th id = unseen-object eval split), plus new eval-only files per 
 `sim_state`) and 5 composition files (`comp_<a>_<b>.eval.jsonl`). Numbers on pre-v2 round
 files are not comparable. Seed 0 throughout.
 
+## 9. Three-arm sequential rounds, Qwen3-4B (2026-07-06) — the benchmark delivers
+Gate (fixed prompts, round-1 fragile): student 0.182, teacher **1.000** (+81.8%) — with
+argument domains documented in the catalog, a 4B teacher applies a stated rule perfectly.
+All arms: 5 rounds, exemplar-free, acquisition 1.00 on every round. Logs:
+runs/20260706-{145438 adapters, 164010 sft, 164022 sdft}; W&B project qwench-rounds.
+
+| arm | acc_final | AIA | BWT | FWT | MMLU drift | comp (at best) | comp (merged) |
+|---|---|---|---|---|---|---|---|
+| SFT | 0.200 | 0.480 | **-1.000** | -0.292 | 0.690->0.555 | 0.00 | — |
+| adapters | **1.000** | **1.000** | **0.000** | -0.088 | none (frozen) | 0.4-0.96 routed | **0.00** |
+| SDFT | 0.559 | 0.862 | -0.551 | -0.038 | none (0.68-0.695) | **1.00** (frag+sealed @r2), 0.96 (frag+heavy @r4) | n/a (shared) |
+
+- **SFT = serial overwriting**: after each round, everything else is ~0 — including
+  behaviors the base had for free and base-task competence (0.305->0.000 after the hot
+  round). MMLU erodes 13.5 pts. FWT negative: training one rule damages the others.
+- **Adapters = perfect isolation, zero synthesis**: retention 1.00 by construction,
+  MMLU exactly frozen; but linear-merged adapters score 0.00 on every composition pair,
+  and semantic-split routing falls to the base model. Knowledge is quarantined.
+- **SDFT = consolidation, with structured interference**: held fragile/sealed/heavy/
+  slippery at 0.96-1.00 through four rounds in ONE set of weights; MMLU flat; base-task
+  competence IMPROVED 0.305->0.50 (positive transfer). Two failure modes, both
+  structured: (a) mechanically CONTRADICTORY rules interfere — hot ("push, don't pick")
+  is destroyed by heavy/slippery training ("pick and carry") and never coexists;
+  (b) late-round drift — round 5 knocked fragile 1.00->0.18. Crucially, **learned rules
+  COMPOSE**: fragile+sealed = 1.00 once both were in-weights, fragile+heavy = 0.96 —
+  where adapter-merging gives 0.00. Composition decays exactly as its component rules
+  drift (1.00->0.84->0.48->0.04).
+
+Headline: **isolation wins retention, consolidation wins composition** — the crossover
+the benchmark was built to expose. SDFT is the only arm that accumulates knowledge into
+shared weights at all (AIA 0.86), preserves general capability, and synthesizes rules;
+its open problems are conflicting-mechanism interference and late-round drift.
+
+Follow-ups: copy-teacher ablation (isolate the protection mechanism), interference
+study (round-order permutations; is hot-vs-carry a fundamental limit?), rehearsal-free
+drift mitigations (lower late-round LR, EMA anchoring), 8B scale.
+
 ## Direction (2026-07-03): single-task forgetting H2Hs are exhausted on this benchmark.
 Next: household knowledge-injection task — facts streamed over rounds, plans that require
 stored facts, retention measured per round. There, context genuinely must be distilled
