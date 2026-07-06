@@ -30,6 +30,47 @@ overview of SDFT and the repo layout, see [README.md](README.md).
   paraphrase pass over instructions only if the gate shows the model over-fits phrasing.
 - **Trainer = custom `transformers.Trainer` subclass** (not a TRL `GKDTrainer` fork); the
   SDFT loss/rollout/EMA are hand-written in `training/sdft.py` + `qwench/sdft_loss.py`.
+- **Corrections after auditing the official code** (github.com/idanshen/Self-Distillation):
+  (1) the in-context demonstration is the example's **own gold response** — the dataset is
+  `(x_i, c_i)` pairs; an earlier revision picked a different same-family example to "avoid
+  leakage", which severed the method's information pathway and left the teacher barely
+  better than the student. (2) The loss is the analytic per-token **forward** KL
+  (teacher‖student) — the official default whose results the paper reports; Eq. 1's reverse
+  KL is mode-seeking and was implicated in the H2H collapse. (3) Rollouts are pure temp-1.0
+  samples; `top_k=0`/`min_p=0` must be passed explicitly or Qwen3's `generation_config.json`
+  silently injects `top_k=20`. (4) Forgetting is compared at the paper protocol (2 epochs,
+  effective batch 32, best-new-task checkpoint), not after 30-epoch over-training.
+
+## Evolving world dynamics — the continual-learning benchmark (Phase 6)
+
+The single-task forgetting H2Hs are exhausted (runs log entries 6–8): tuned SFT learns
+this task fully with zero forgetting, so nothing on the single-task axis *needs* continual
+learning. This benchmark creates the need: **the robot's world reveals new physics over
+time, and the model must store each rule in its weights without losing earlier ones.**
+
+- **Ground truth**: `qwench/dynamics.py` defines 5 traits, one per round —
+  fragile (place needs `care=true`), sealed (open before placing in), hot (push, don't
+  pick), heavy (pick needs `grip=firm`), slippery (carry, don't push). `world.py`
+  enforces all rules at all times; what evolves is the model's knowledge.
+- **Fairness invariants**: the skill API is public from day one (catalog shows
+  `pick(grip?)`, `place(care?)`); traits are visible in the scene JSON; instructions are
+  mechanism-neutral ("move X to Y" — the trait decides push vs carry). The ONLY missing
+  ingredient is the rule, and it is verbalized in every gold demo's `thinking` — the
+  demonstration carries exactly the knowledge to distill.
+- **Load-bearing rules**: tests/test_dynamics.py proves every rule blocks the
+  rule-ignorant plan variant, so success requires the knowledge (chance can't pass).
+- **Data**: `python -m qwench.generate --dynamics` → `data/dynamics/round<r>_<trait>.
+  {train,heldout}.jsonl` (~125 train / ~25 heldout per round).
+- **Protocol**: train sequentially round 1→5 (SFT arm vs SDFT arm, per-method best
+  config; SDFT stable envelope from entry 8: lr 1e-5). After each round r, evaluate:
+  acquisition (heldout of round r), retention (heldout of rounds < r), base competence
+  (original 4-family heldout), MMLU. Headline plot: retention curves — SFT is predicted
+  to overwrite earlier rules; SDFT to accumulate.
+- **Planned ablation**: copy-permitted teacher (drop the "response of your own" cue) —
+  on-policy states with ~gold targets — isolates whether SDFT's protection comes from
+  the state distribution or the self-projected targets.
+- **Runner**: `training/forget_rounds.py` (todo) — sequential-rounds driver reusing the
+  H2H scaffold; smoke on the rog 4060 with Qwen3-0.6B before any pod run.
 
 ## The go/no-go gate (Phase 2)
 

@@ -25,7 +25,9 @@ def grade(example: dict[str, Any], model_output: str) -> dict[str, Any]:
     except PlanInvalid as e:
         return {"success": False, "stage": "parse_or_schema", "reason": str(e)}
     try:
-        world = execute_plan(example["scene_state"], steps)
+        # Semantic-split records carry a ground-truth sim_state (traits present) that
+        # differs from the observed scene_state (traits stripped) — execute the truth.
+        world = execute_plan(example.get("sim_state", example["scene_state"]), steps)
     except SkillError as e:
         return {"success": False, "stage": "execution", "reason": str(e)}
     if not world.satisfies(goal):

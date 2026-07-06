@@ -27,7 +27,12 @@
             "enum": ["open", "closed"],
             "description": "Present only for articulated objects."
           },
-          "reachable": { "type": "boolean", "description": "Whether the object is within manipulation range from the robot's current base pose." }
+          "reachable": { "type": "boolean", "description": "Whether the object is within manipulation range from the robot's current base pose." },
+          "traits": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Observable physical traits of the object (e.g. 'fragile', 'hot'). The dynamics they imply are part of the world's physics."
+          }
         }
       }
     },

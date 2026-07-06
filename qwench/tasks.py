@@ -15,8 +15,10 @@ from __future__ import annotations
 import random
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
+from .dynamics import SOLVABLE_PAIRS, TRAITS, comp_family
 from .world import ARTICULATED, GRASPABLE, LOCATION, RECEPTACLE, SURFACE, is_reachable
 
 # Vocabulary the templated scenes draw from.
@@ -35,6 +37,9 @@ class Instance:
     goal: list[tuple]
     # human-readable slots the instruction templates fill in
     slots: dict[str, str]
+    # semantic-inference split: ground truth keeps traits, but the RENDERED scene
+    # (what the model sees) has them stripped — build_record handles the split.
+    hide_traits: bool = False
 
 
 def _surface_obj(sid: str) -> dict[str, Any]:
@@ -132,8 +137,172 @@ FAMILIES: dict[str, Callable[[random.Random], Instance]] = {
 }
 
 
+# --- Evolving-dynamics families (one per trait; see qwench/dynamics.py) ------
+# Each train scene contains exactly ONE trait-bearing object so every episode
+# isolates a single rule. Instructions use neutral phrasing ("move X to Y") —
+# the trait, not the wording, must determine the correct mechanism.
+#
+# Every generator takes:
+#   pool    — object-id vocabulary (default: the trait's TRAIN ids; the unseen and
+#             semantic eval splits pass their own pools)
+#   family  — Instance.family override (variant registration stamps split names)
+#   hidden  — semantic split: ground truth keeps the trait, the rendered scene won't
+
+def _dyn_graspable(trait: str, rng: random.Random, at: str,
+                   pool: list[str] | None = None) -> dict[str, Any]:
+    return {"id": rng.choice(pool or TRAITS[trait].train_objects), "type": GRASPABLE,
+            "at": at, "traits": [trait]}
+
+
+def _to_receptacle(rng: random.Random, src: str) -> tuple[str, str, str]:
+    """(receptacle id, its location, relation) for place-into/onto episodes."""
+    in_recep = rng.random() < 0.5
+    recep = rng.choice(["bin", "box", "basket"] if in_recep else RECEPTACLES_ON)
+    recep_loc = rng.choice([x for x in LOCATIONS if x != src])
+    return recep, recep_loc, ("in" if in_recep else "on")
+
+
+def _to_location(rng: random.Random, src: str) -> str:
+    return rng.choice([x for x in LOCATIONS if x != src])
+
+
+def _scene(objects: list[dict], rng: random.Random, *extra_surfaces: str) -> dict:
+    for s in set(extra_surfaces) & set(SURFACES):
+        objects.append(_surface_obj(s))
+    return _finalize({"objects": objects, "robot": _base_robot(rng.choice(LOCATIONS))})
+
+
+def gen_dyn_fragile(rng: random.Random, pool=None, family="dyn_fragile",
+                    hidden=False) -> Instance:
+    src = rng.choice(SURFACES)
+    obj = _dyn_graspable("fragile", rng, src, pool)
+    recep, recep_loc, relation = _to_receptacle(rng, src)
+    scene = _scene([obj, {"id": recep, "type": RECEPTACLE, "at": recep_loc}],
+                   rng, src, recep_loc)
+    return Instance(family, scene, [("at", obj["id"], recep, relation)],
+                    {"object": obj["id"], "receptacle": recep, "relation": relation},
+                    hide_traits=hidden)
+
+
+def gen_dyn_sealed(rng: random.Random, pool=None, family="dyn_sealed",
+                   hidden=False) -> Instance:
+    g = rng.choice(GRASPABLES)
+    src = rng.choice(SURFACES)
+    container = rng.choice(pool or TRAITS["sealed"].train_objects)
+    cont_loc = rng.choice([x for x in LOCATIONS if x != src])
+    scene = _scene([
+        {"id": g, "type": GRASPABLE, "at": src},
+        {"id": container, "type": RECEPTACLE, "at": cont_loc, "traits": ["sealed"],
+         "articulation": rng.choice(["open", "closed"])},
+    ], rng, src, cont_loc)
+    return Instance(family, scene, [("at", g, container, "in")],
+                    {"object": g, "receptacle": container, "relation": "in"},
+                    hide_traits=hidden)
+
+
+def _gen_dyn_to_location(trait: str, rng: random.Random, pool, family,
+                         hidden) -> Instance:
+    src = rng.choice(SURFACES)
+    obj = _dyn_graspable(trait, rng, src, pool)
+    dst = _to_location(rng, src)
+    objects = [obj]
+    if dst not in SURFACES:
+        objects.append({"id": dst, "type": LOCATION})
+    scene = _scene(objects, rng, src, dst)
+    return Instance(family, scene, [("at", obj["id"], dst)],
+                    {"object": obj["id"], "target": dst}, hide_traits=hidden)
+
+
+def gen_dyn_hot(rng: random.Random, pool=None, family="dyn_hot", hidden=False):
+    return _gen_dyn_to_location("hot", rng, pool, family, hidden)
+
+
+def gen_dyn_heavy(rng: random.Random, pool=None, family="dyn_heavy", hidden=False):
+    src = rng.choice(SURFACES)
+    obj = _dyn_graspable("heavy", rng, src, pool)
+    recep, recep_loc, relation = _to_receptacle(rng, src)
+    scene = _scene([obj, {"id": recep, "type": RECEPTACLE, "at": recep_loc}],
+                   rng, src, recep_loc)
+    return Instance(family, scene, [("at", obj["id"], recep, relation)],
+                    {"object": obj["id"], "receptacle": recep, "relation": relation},
+                    hide_traits=hidden)
+
+
+def gen_dyn_slippery(rng: random.Random, pool=None, family="dyn_slippery", hidden=False):
+    return _gen_dyn_to_location("slippery", rng, pool, family, hidden)
+
+
+DYN_FAMILIES: dict[str, Callable[[random.Random], Instance]] = {
+    "dyn_fragile": gen_dyn_fragile,
+    "dyn_sealed": gen_dyn_sealed,
+    "dyn_hot": gen_dyn_hot,
+    "dyn_heavy": gen_dyn_heavy,
+    "dyn_slippery": gen_dyn_slippery,
+}
+
+
+# --- Composition families (eval-only; solvable pairs from dynamics.COMP_PAIRS) ---
+# Object ids come from SEEN train pools with both traits explicit, so composition
+# is the only new factor (no unseen-name confound).
+
+def make_comp_generator(a: str, b: str) -> Callable[[random.Random], Instance]:
+    family = comp_family(a, b)
+
+    def gen(rng: random.Random) -> Instance:
+        src = rng.choice(SURFACES)
+        if "sealed" in (a, b):
+            other = b if a == "sealed" else a
+            obj = _dyn_graspable(other, rng, src)
+            container = rng.choice(TRAITS["sealed"].train_objects)
+            cont_loc = rng.choice([x for x in LOCATIONS if x != src])
+            scene = _scene([obj, {"id": container, "type": RECEPTACLE, "at": cont_loc,
+                                  "traits": ["sealed"],
+                                  "articulation": rng.choice(["open", "closed"])}],
+                           rng, src, cont_loc)
+            return Instance(family, scene, [("at", obj["id"], container, "in")],
+                            {"object": obj["id"], "receptacle": container,
+                             "relation": "in"})
+        # both traits on the moved object
+        pool = TRAITS[a].train_objects + TRAITS[b].train_objects
+        obj = {"id": rng.choice(pool), "type": GRASPABLE, "at": src,
+               "traits": sorted((a, b), key=lambda t: TRAITS[t].round)}
+        if "slippery" in (a, b):
+            # location goal so the no-push rule is load-bearing
+            dst = _to_location(rng, src)
+            objects = [obj]
+            if dst not in SURFACES:
+                objects.append({"id": dst, "type": LOCATION})
+            scene = _scene(objects, rng, src, dst)
+            return Instance(family, scene, [("at", obj["id"], dst)],
+                            {"object": obj["id"], "target": dst})
+        recep, recep_loc, relation = _to_receptacle(rng, src)
+        scene = _scene([obj, {"id": recep, "type": RECEPTACLE, "at": recep_loc}],
+                       rng, src, recep_loc)
+        return Instance(family, scene, [("at", obj["id"], recep, relation)],
+                        {"object": obj["id"], "receptacle": recep, "relation": relation})
+
+    return gen
+
+
+COMP_FAMILIES: dict[str, Callable[[random.Random], Instance]] = {
+    comp_family(a, b): make_comp_generator(a, b) for a, b in SOLVABLE_PAIRS
+}
+
+# Eval-split variants: unseen-object and semantic-inference, per trait.
+DYN_EVAL_FAMILIES: dict[str, Callable[[random.Random], Instance]] = {}
+for _t in TRAITS.values():
+    _base = DYN_FAMILIES[_t.family]
+    DYN_EVAL_FAMILIES[f"{_t.family}_unseen"] = partial(
+        _base, pool=[_t.unseen_object], family=f"{_t.family}_unseen")
+    DYN_EVAL_FAMILIES[f"{_t.family}_semantic"] = partial(
+        _base, pool=list(_t.semantic_objects), family=f"{_t.family}_semantic",
+        hidden=True)
+
+ALL_FAMILIES = {**FAMILIES, **DYN_FAMILIES, **DYN_EVAL_FAMILIES, **COMP_FAMILIES}
+
+
 def generate_instances(family: str, n: int, seed: int) -> Iterator[Instance]:
     rng = random.Random(seed)
-    gen = FAMILIES[family]
+    gen = ALL_FAMILIES[family]
     for _ in range(n):
         yield gen(rng)

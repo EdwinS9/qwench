@@ -19,6 +19,8 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from .dynamics import trait_of
+
 
 class SkillError(Exception):
     """Raised when a skill is called with an unsatisfied precondition."""
@@ -87,7 +89,7 @@ class World:
         self.state["robot"]["base_at"] = target
         self.refresh_reachability()
 
-    def pick(self, object: str) -> None:
+    def pick(self, object: str, grip: str | None = None) -> None:
         o = self.obj(object)
         if self.holding is not None:
             raise SkillError(f"cannot pick '{object}': gripper holds '{self.holding}'")
@@ -95,29 +97,45 @@ class World:
             raise SkillError(f"cannot pick non-graspable '{object}' ({o['type']})")
         if not self._reachable(object):
             raise SkillError(f"cannot pick '{object}': not reachable from '{self.base_at}'")
+        # --- dynamics rules (ground-truth physics; see qwench/dynamics.py) ---
+        if "hot" in trait_of(o):
+            raise SkillError(f"'{object}' is too hot to grasp — push it instead")
+        if "heavy" in trait_of(o) and grip != "firm":
+            raise SkillError(f"'{object}' slips from the gripper — pick it with grip='firm'")
         o["at"] = None
         o["relation"] = None  # drop any stale resting relation
         self.state["robot"]["gripper"]["holding"] = object
 
-    def place(self, target: str, relation: str = "on") -> None:
+    def place(self, target: str, relation: str = "on", care: bool | None = None) -> None:
         if self.holding is None:
             raise SkillError("cannot place: gripper is empty")
         tgt = self.obj(target)  # raises on unknown target
-        if tgt["type"] == ARTICULATED and tgt.get("articulation") != "open":
+        # Articulated targets AND sealed containers must be open before placing inside.
+        needs_opening = tgt["type"] == ARTICULATED or "sealed" in trait_of(tgt)
+        if needs_opening and tgt.get("articulation") != "open":
             raise SkillError(
                 f"cannot place into '{target}': it is "
-                f"{tgt.get('articulation', 'closed')}, not open"
+                f"{tgt.get('articulation', 'sealed')}, not open"
             )
         if self.base_at != target:
             raise SkillError(f"cannot place on '{target}': base is at '{self.base_at}'")
         held = self.obj(self.holding)
+        # --- dynamics rule: fragile items shatter without a careful set-down ---
+        if "fragile" in trait_of(held) and care is not True:
+            raise SkillError(
+                f"'{self.holding}' shattered — fragile items must be placed with care=true"
+            )
         held["at"] = target
         held["relation"] = relation  # 'on' | 'in' — checked by satisfies() 4-tuple goals
         self.state["robot"]["gripper"]["holding"] = None
 
+    def _openable(self, o: dict[str, Any]) -> bool:
+        # Articulated objects and sealed containers (jars, tins) have an open/closed state.
+        return o["type"] == ARTICULATED or "sealed" in trait_of(o)
+
     def open(self, object: str) -> None:
         o = self.obj(object)
-        if o["type"] != ARTICULATED:
+        if not self._openable(o):
             raise SkillError(f"cannot open non-articulated '{object}'")
         if not self._reachable(object):
             raise SkillError(f"cannot open '{object}': not reachable")
@@ -125,7 +143,7 @@ class World:
 
     def close(self, object: str) -> None:
         o = self.obj(object)
-        if o["type"] != ARTICULATED:
+        if not self._openable(o):
             raise SkillError(f"cannot close non-articulated '{object}'")
         if not self._reachable(object):
             raise SkillError(f"cannot close '{object}': not reachable")
@@ -137,6 +155,9 @@ class World:
             raise SkillError("cannot push while holding an object")
         if not self._reachable(object):
             raise SkillError(f"cannot push '{object}': not reachable")
+        # --- dynamics rule: slippery items cannot be pushed reliably ---
+        if "slippery" in trait_of(o):
+            raise SkillError(f"'{object}' slides away uncontrollably — carry it instead")
         self.obj(target)  # raises on unknown destination
         o["at"] = target
 

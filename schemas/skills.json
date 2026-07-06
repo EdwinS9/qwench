@@ -30,6 +30,12 @@
           "object": {
             "type": "string",
             "description": "Object id to grasp, e.g. 'red_cube'."
+          },
+          "grip": {
+            "type": "string",
+            "enum": ["normal", "firm"],
+            "default": "normal",
+            "description": "Gripper force profile to use for the grasp."
           }
         }
       }
@@ -51,6 +57,11 @@
             "enum": ["on", "in"],
             "default": "on",
             "description": "Spatial relation of the placed object to the target."
+          },
+          "care": {
+            "type": "boolean",
+            "default": false,
+            "description": "Use the slow, compliant set-down motion."
           }
         }
       }
