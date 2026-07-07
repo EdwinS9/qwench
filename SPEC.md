@@ -12,7 +12,9 @@ overview of SDFT and the repo layout, see [README.md](README.md).
 | 2 | Teacher-beats-student gate — base Qwen3-8B with/without demo on heldout (`eval/gate.py`); passes if the teacher leads by ≥ 15%. | built |
 | 3 | SFT baseline (`training/sft.py`), live W&B logging. | built |
 | 4 | SDFT trainer (`training/sdft.py`): on-policy rollout → student & EMA-teacher dual forward → analytic per-token reverse-KL → EMA update. | built, pending GPU validation |
-| 5 | Compare SDFT vs SFT on (a) plan accuracy, (b) forgetting. | todo |
+| 5 | Compare SDFT vs SFT on (a) plan accuracy, (b) forgetting. | done (runs log 5–8: single-task H2H exhausted — tuned SFT does not forget here) |
+| 6 | Evolving-dynamics CL benchmark: 5 trait rules in rounds + unseen/semantic/composition splits + CL metrics (`qwench/dynamics.py`, `clmetrics.py`). | done |
+| 7 | Three-arm sequential study (SFT / SDFT / adapter-routing) via `training/forget_rounds.py`. | done — see REPORT.md |
 
 ## Decisions
 

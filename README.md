@@ -65,6 +65,30 @@ teacher clearly out-plans the bare student. If it doesn't, SDFT has nothing to d
 This mirrors the paper's strongest result (tool use), retargeted to robot primitives,
 and follows the LLM-as-planner pattern of SayCan / Code-as-Policies.
 
+---
+
+## The evolving-dynamics continual-learning benchmark
+
+The repo's centerpiece: a benchmark where continual learning is genuinely *necessary*
+— the world's physics grows one rule per round (fragile items shatter without
+`care=true`; hot items must be pushed, never grasped; …), each rule is enforced by the
+executor and provably load-bearing, and the model must absorb the stream into its
+weights exemplar-free without losing earlier rounds. Eval splits probe how knowledge
+is stored: unseen-object (trait vs token binding), semantic-inference (concept binding,
+trait hidden), and composition (two rules in one plan).
+
+Three learning strategies at Qwen3-4B, all with perfect per-round acquisition:
+
+| arm | final acc | BWT | MMLU | composition (merged/best) |
+|---|---|---|---|---|
+| sequential SFT | 0.20 | −1.00 | −13.5 pts | 0.00 |
+| adapter-per-round + routing | **1.00** | **0.00** | frozen | **0.00** merged |
+| SDFT | 0.56 | −0.55 | flat | **1.00** at best |
+
+**Isolation wins retention; consolidation wins composition.** Full analysis, matrices,
+and reproduction commands: **[REPORT.md](REPORT.md)**. Benchmark design:
+`qwench/dynamics.py` + SPEC.md; sequential driver: `training/forget_rounds.py`.
+
 ### Where the data comes from
 
 Each example is `(instruction, scene_state) → gold_plan`, generated procedurally with no
@@ -85,18 +109,21 @@ Four task families: PickAndPlace · Open/Close articulated · Push · Stack. Reg
 ```
 schemas/        Skill API + plan + scene-state JSON schemas
 qwench/         data generation, symbolic world/executor, grader, shared prompts
-  world.py        symbolic executor + goal checker (the ground-truth grader)
-  tasks.py        scene + goal generators per family
-  solver.py       procedural gold-plan construction
+  world.py        symbolic executor + goal checker (enforces the dynamics rules)
+  dynamics.py     trait-rule registry: rounds, vocab, eval-split pools, comp pairs
+  tasks.py        scene + goal generators per family (incl. dynamics + splits)
+  solver.py       procedural gold-plan construction (incl. generic comp solver)
   skills.py       plan validation against the schemas
-  prompts.py      student / teacher message construction
-  grade.py        stage-aware plan grader
-  sdft_loss.py    analytic per-token reverse-KL objective
-  generate.py     generate → validate → execute/verify → split
-data/           generated train/heldout JSONL
-eval/gate.py    teacher-beats-student go/no-go gate (Modal)
-training/       SFT baseline + SDFT trainer + shared eval/W&B scaffold (Modal)
-tests/          world preconditions, validator, grader stages, KL-loss correctness
+  prompts.py      student / teacher message construction (paper template)
+  grade.py        stage-aware plan grader (sim_state-aware for the semantic split)
+  sdft_loss.py    analytic per-token forward/reverse-KL objective
+  clmetrics.py    ACC / AIA / BWT / FWT / forgetting from the round matrix
+  generate.py     generate → validate → execute/verify → split (+ --dynamics)
+data/           generated train/heldout JSONL + data/dynamics/ round files
+eval/gate.py    teacher-beats-student go/no-go gate (Modal or direct)
+training/       SFT + SDFT trainers, sequential-rounds driver (forget_rounds.py)
+deploy/         RunPod launch/watch/resume scripts (detached runs, auto-teardown)
+tests/          world rules, validator, grader stages, KL loss, split isolation
 ```
 
 The SDFT trainer (`training/sdft.py`) is a custom subclass of HF `transformers.Trainer`
